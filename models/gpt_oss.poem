@@ -48,15 +48,15 @@ def attention(c, windowed):
     q_w, kv_w = c.q_heads * hd, c.kv_heads * hd
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     win = c.window if windowed else None
-    rotation = rotary.yarn(
-        yarn(
-            factor = c.yarn_factor,
-            beta_fast = c.yarn_beta_fast,
-            beta_slow = c.yarn_beta_slow,
-            original_max_position = c.yarn_original_max_position,
-        ),
-        attention_factor = c.yarn_attention_factor,
-    )
+    scaling = rope_scaling({
+        "rope_type": "yarn",
+        "factor": c.yarn_factor,
+        "beta_fast": c.yarn_beta_fast,
+        "beta_slow": c.yarn_beta_slow,
+        "original_max_position_embeddings": c.yarn_original_max_position,
+        "attention_factor": c.yarn_attention_factor,
+        "truncate": False,
+    })
     s = struct(
         q = linear(c.hidden, q_w, bias = True, group = "proj"),
         k = linear(c.hidden, kv_w, bias = True, group = "proj"),
@@ -72,7 +72,7 @@ def attention(c, windowed):
         write_offset = inputs.write_offset(s.kv)
 
         q, k, v = s.q(x), s.k(x), s.v(x)
-        q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotation, k = k)
+        q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k, scaling = scaling)
         ops.attn.kv_append(k, v, pages, write_page, write_offset)
 
         # Each lane by its kind, the sinks folded in; a full layer's scores

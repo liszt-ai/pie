@@ -27,6 +27,21 @@ const ROWS: [&str; 3] = [
 ];
 
 #[test]
+fn gpt_oss_uses_the_exact_yarn_ramp() {
+    let row = poem_compiler::testing::deployment(ROWS[0]);
+    let trace = row.trace(Platform::Metal);
+    let freqs = trace.nodes.iter().find_map(|node| match &node.op {
+        Operation::Elemwise(poem::Elemwise::Rope { freqs, .. }) => freqs.as_ref(),
+        _ => None,
+    });
+    let freqs = freqs.expect("gpt-oss states its YaRN frequencies");
+    // Pairs near each end of the 8.09278–17.39802 ramp.
+    assert!((freqs.inv_freq[9] - 0.031_705_696).abs() < 1e-8);
+    assert!((freqs.inv_freq[17] - 0.000_129_318_7).abs() < 1e-9);
+    assert_eq!(freqs.mscale, 1.346_573_6);
+}
+
+#[test]
 fn every_gpt_oss_row_declares_a_masked_arm_and_exports_its_scores() {
     for row in ROWS.map(poem_compiler::testing::deployment) {
         for platform in PLATFORMS {
