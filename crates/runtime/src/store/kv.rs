@@ -291,6 +291,10 @@ pub struct KvStore {
     log_seq: u64,
     seq: u64,
     outstanding: BTreeSet<u64>,
+    /// The pages fires copy from, each with the epoch of the last such fire:
+    /// the set it copies for no longer names the page, so nothing else says
+    /// it is still to be read. None of a retired epoch.
+    copied: Vec<(PhysicalKvPageId, u64)>,
     moved: Arc<tokio::sync::Notify>,
     /// Told when pages may have joined the cache: a fire's pages settle, or
     /// a working set is released and keeps its sealed prefix.
@@ -516,6 +520,7 @@ impl KvStore {
             log_seq: 0,
             seq: 0,
             outstanding: BTreeSet::new(),
+            copied: Vec::new(),
             moved: Arc::new(tokio::sync::Notify::new()),
             cached: Arc::new(tokio::sync::Notify::new()),
             changed: Arc::new(tokio::sync::Notify::new()),
@@ -949,8 +954,12 @@ impl KvStore {
 
     pub fn retire_idle(&mut self) {
         let retired = self.retired_through();
+        let (copied, landed) =
+            (std::mem::take(&mut self.copied).into_iter()).partition(|&(_, epoch)| epoch > retired);
+        self.copied = copied;
         self.table.epochs(self.seq, retired);
         self.pool.retire_through(retired);
+        self.state_copied_idle(landed);
     }
 
     /// The last epoch every fire through which has retired.
@@ -1248,13 +1257,16 @@ impl KvStore {
             .table
             .cache_only_pages(&self.roots(ids), &[])
             .into_iter()
-            .filter(|(at, _)| on_host.contains(at))
+            .filter(|&(at, id)| on_host.contains(&at) && self.copied_through(id) == 0)
             .take(most)
             .collect();
         self.set_pages_aside(pages)
     }
 
-    fn set_pages_aside(&mut self, pages: Vec<(TriePageLocation, PhysicalKvPageId)>) -> usize {
+    /// All but those a fire on its way copies: a page aside is given back at
+    /// once when let go, as one no fire reads.
+    fn set_pages_aside(&mut self, mut pages: Vec<(TriePageLocation, PhysicalKvPageId)>) -> usize {
+        pages.retain(|&(_, id)| self.copied_through(id) == 0);
         let replacements: Vec<_> = pages
             .iter()
             .map(|&(at, id)| (at, KvPageBacking::Resident(id), KvPageBacking::Aside(id)))
@@ -2207,8 +2219,7 @@ impl KvStore {
             *flat = None;
         }
         let count = txn.pages.len();
-        self.pool
-            .release_reserved(txn.pages.into_iter().map(|(_, from, _)| from).collect());
+        self.give_back(txn.pages.into_iter().map(|(_, from, _)| from).collect());
         self.end_move(freed);
         Ok(count)
     }
@@ -3018,7 +3029,10 @@ impl KvStore {
         let Some(tracker) = self.pool.vm_tracker() else {
             return;
         };
-        let idle = self.table.unused_cache_device_page_ids_along(nodes);
+        let mut idle = self.table.unused_cache_device_page_ids_along(nodes);
+        // One a fire on its way copies is still to be read: dropped, that
+        // fire would find no page.
+        idle.retain(|&page| self.copied_through(PhysicalKvPageId(page)) == 0);
         if idle.is_empty() {
             return;
         }
@@ -3493,10 +3507,49 @@ impl KvStore {
         if let Some(reclaiming) = &mut self.reclaiming {
             reclaiming.extend(&resident);
         }
+        // (one a fire on its way copies waits for that fire too)
+        let (copied, resident): (Vec<_>, Vec<_>) = resident
+            .into_iter()
+            .partition(|id| self.copied_through(*id) > epoch);
+        for id in copied {
+            self.pool
+                .recycle_after_epoch(vec![id], self.copied_through(id));
+        }
         self.pool.recycle_after_epoch(resident, epoch);
         // Read by no fire since it was set aside.
         self.pool.release_reserved(aside);
         self.release_swapped(swapped);
+    }
+
+    /// Gives back device pages whose sets' fires have all settled: now, or
+    /// once a fire of another set on its way has copied them.
+    fn give_back(&mut self, pages: Vec<PhysicalKvPageId>) {
+        let (copied, pages): (Vec<_>, Vec<_>) =
+            (pages.into_iter()).partition(|&id| self.copied_through(id) > 0);
+        for id in copied {
+            let epoch = self.copied_through(id);
+            self.pool.recycle_after_epoch(vec![id], epoch);
+        }
+        self.pool.release_reserved(pages);
+    }
+
+    /// Tells the shard of pages whose last copy is made, those only the cache
+    /// holds: [`Self::state_idle`] left them out while a fire was to read them.
+    fn state_copied_idle(&self, landed: Vec<(PhysicalKvPageId, u64)>) {
+        let entries = (landed.iter())
+            .filter_map(|(page, _)| self.cache_page_keys.get(&page.0))
+            .flatten();
+        let nodes: Vec<NodeId> = entries
+            .filter_map(|id| self.cache.get(id))
+            .flat_map(|entry| self.table.ancestor_chain(entry.path.terminal))
+            .collect();
+        self.state_idle(&nodes);
+    }
+
+    /// The epoch of the last fire that copies page `id`, 0 where none does.
+    fn copied_through(&self, id: PhysicalKvPageId) -> u64 {
+        let copied = self.copied.iter().filter(|&&(page, _)| page == id);
+        copied.map(|&(_, epoch)| epoch).max().unwrap_or(0)
     }
 
     fn release_swapped(&mut self, backings: impl IntoIterator<Item = KvPageBacking>) {
@@ -3648,6 +3701,8 @@ impl KvStore {
         let ws = prepared.ws;
         let seq = prepared.seq;
         let mut freed = Vec::new();
+        self.copied
+            .extend(prepared.copy_plan().map(|(src, _)| (src, seq)));
 
         for (target, commit) in prepared.targets.iter().zip(commits) {
             if let PreparedTarget::InPlace { index, .. } = *target {
@@ -4327,7 +4382,7 @@ impl KvStore {
         // by as many more (Qwen3-8B c256: 841 suspends where main moves 338).
         let given: Vec<PhysicalKvPageId> = txn.pages.iter().map(|page| page.gpu_id).collect();
         self.check_given_back(&given, "a suspend's commit");
-        self.pool.release_reserved(given);
+        self.give_back(given);
         self.end_move(freed);
         Ok(count)
     }
@@ -4371,7 +4426,7 @@ impl KvStore {
                 .unwrap_or_default();
             let mut ws_pages = Vec::new();
             for (_, pid) in movable {
-                if seen.insert(pid) {
+                if self.copied_through(pid) == 0 && seen.insert(pid) {
                     ws_pages.push(pid);
                     all_pages.push(pid);
                 }
@@ -4387,7 +4442,7 @@ impl KvStore {
         {
             let entry = by_ws.entry(first_ws).or_default();
             for (_, pid) in group_movable {
-                if seen.insert(pid) {
+                if self.copied_through(pid) == 0 && seen.insert(pid) {
                     entry.push(pid);
                     all_pages.push(pid);
                 }
@@ -4398,7 +4453,12 @@ impl KvStore {
         for (ws, pages) in by_ws {
             self.vm_suspended.entry(ws).or_default().extend(pages);
         }
-        self.table.set_suspended(working_sets, true);
+        // Marked only where it gave room: one that gave none runs on, and its
+        // reads hold what it shares. A `vm_unsuspend` in the planner, which
+        // takes the mark back afterwards, would replace this.
+        if !unpinned.is_empty() {
+            self.table.set_suspended(working_sets, true);
+        }
         unpinned.len()
     }
 

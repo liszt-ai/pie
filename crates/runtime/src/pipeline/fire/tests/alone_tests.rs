@@ -129,3 +129,56 @@ async fn a_context_ends_inside_its_last_page() {
         "{refused}"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn fork_page_is_held_until_the_copy_retires() {
+    let (model, stores, mut ctx) = device(94, 16);
+    let parent = set(model, &stores, 4, 2);
+    let (fork, source) = {
+        let mut kv = stores.kv.lock();
+        kv.log_rows(parent.id, 0, &[1, 2, 3, 4, 5, 6][..].into())
+            .unwrap();
+        kv.fold(parent.id, 6, false).unwrap();
+        kv.keep_checkpoint(parent.id, 1, None);
+        assert_eq!(kv.cache_ids().len(), 1);
+        let source = kv.lookup(parent.id, 1).unwrap().0;
+        (parent.forked(kv.fork(parent.id).unwrap()), source)
+    };
+
+    let copying = fire(&mut ctx, model, &stores, &[(&fork, 1..2)])
+        .await
+        .unwrap();
+    assert_eq!(copying.copies.0, [source]);
+    parent.release();
+
+    let other = set(model, &stores, 1, 0);
+    let waiting = fire(&mut ctx, model, &stores, &[(&other, 0..1)])
+        .await
+        .unwrap();
+    assert_ne!(stores.kv.lock().lookup(other.id, 0).unwrap().0, source);
+
+    drop(copying);
+    let next = set(model, &stores, 1, 0);
+    let _next = fire(&mut ctx, model, &stores, &[(&next, 0..1)])
+        .await
+        .unwrap();
+    assert_eq!(stores.kv.lock().lookup(next.id, 0).unwrap().0, source);
+    drop(waiting);
+}
+
+/// A set whose suspend freed nothing runs on: the page its fork reads too
+/// is not put away under it as the fork is suspended next.
+#[test]
+fn a_suspend_that_frees_nothing_keeps_the_shared_page() {
+    let (model, stores, _ctx) = device(95, 16);
+    let tracker = Arc::new(crate::store::vm::VmTracker::new(16));
+    stores.kv.lock().attach_vm_tracker(tracker);
+    let parent = set(model, &stores, 1, 1);
+    let mut kv = stores.kv.lock();
+    let page = kv.lookup(parent.id, 0).unwrap();
+    let fork = kv.fork(parent.id).unwrap();
+    for ws in [parent.id, fork] {
+        assert_eq!(kv.vm_suspend(&[ws].into()), 0);
+        assert!(kv.credit_ref(page).is_some());
+    }
+}
