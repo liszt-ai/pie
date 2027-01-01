@@ -182,3 +182,20 @@ fn a_suspend_that_frees_nothing_keeps_the_shared_page() {
         assert!(kv.credit_ref(page).is_some());
     }
 }
+
+/// A page put out counts once against the room below the device, whichever
+/// sets list it and however often each is asked again.
+#[test]
+fn a_page_put_out_counts_once() {
+    let (model, stores, _ctx) = device(96, 16);
+    let tracker = Arc::new(crate::store::vm::VmTracker::new(16));
+    stores.kv.lock().attach_vm_tracker(tracker);
+    let parent = set(model, &stores, 1, 1);
+    let mut kv = stores.kv.lock();
+    let fork = kv.fork(parent.id).unwrap();
+    assert_eq!(kv.vm_suspend(&[parent.id, fork].into()), 1);
+    for ws in [parent.id, fork, parent.id, fork] {
+        assert_eq!(kv.vm_suspend(&[ws].into()), 0);
+        assert_eq!(kv.vm_suspended_total(), 1);
+    }
+}
