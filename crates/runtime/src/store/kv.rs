@@ -260,8 +260,6 @@ pub struct KvStore {
     flat: HashMap<WorkingSetId, Option<Vec<PhysicalKvPageId>>>,
     /// Logical KV pages held in VM-suspended state (`Unpin(Preserve)`) per working set.
     vm_suspended: HashMap<WorkingSetId, Vec<PhysicalKvPageId>>,
-    /// How many pages are idle cache set aside ([`KvPageBacking::Aside`]).
-    aside: usize,
     /// The model's domain ([`state::identity::ModelIdentity::domain`]):
     /// what every set's own domain is derived under, and what snapshots are
     /// checked against.
@@ -505,7 +503,6 @@ impl KvStore {
             shape: None,
             flat: HashMap::new(),
             vm_suspended: HashMap::new(),
-            aside: 0,
             domain: hash::cache_domain(&seed),
             scopes: HashMap::new(),
             private_seed: seed,
@@ -1281,7 +1278,6 @@ impl KvStore {
         self.idle_moved.set(true);
         let mode = ::engine::wire::UnpinMode::Movable;
         let freed = self.pool.vm_suspend(&ids, mode).len();
-        self.aside += ids.len();
         tracing::debug!(target: "pie::kv", pages = freed, "idle cache set aside");
         freed
     }
@@ -1320,7 +1316,6 @@ impl KvStore {
         let room = granted.drain(..aside.len()).collect();
         let saved: Vec<PhysicalKvPageId> = aside.into_iter().map(|(_, id)| id).collect();
         self.pool.vm_resume(&saved, room);
-        self.aside -= saved.len();
         self.table.pin(last.node);
         Ok(Some(ReaderPin {
             nodes: vec![last.node],
@@ -3522,7 +3517,6 @@ impl KvStore {
         }
         self.pool.recycle_after_epoch(resident, epoch);
         // Read by no fire since it was set aside.
-        self.aside -= aside.len();
         self.pool.release_reserved(aside);
         self.release_swapped(swapped);
     }
@@ -4415,7 +4409,7 @@ impl KvStore {
     /// cache set aside is none of them: it yields its place there to them.
     #[must_use]
     pub fn vm_suspended_total(&self) -> usize {
-        self.pool.vm_suspended_count().saturating_sub(self.aside)
+        self.vm_suspended.values().map(Vec::len).sum()
     }
 
     /// Suspends `working_sets` via `VmMemory` (`Unpin(Preserve)`): releases their
